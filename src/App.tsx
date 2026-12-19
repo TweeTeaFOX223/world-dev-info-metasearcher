@@ -1,8 +1,18 @@
 import { useState, useEffect } from "preact/hooks";
-import type { Config, AppSettings, SearchEngine, TabConfig } from "./types";
+import type {
+  Config,
+  AppSettings,
+  SavedSearch,
+  SearchEngine,
+  SortMode,
+  TabConfig,
+} from "./types";
 import { TabBar } from "./components/TabBar";
 import { SearchBox } from "./components/SearchBox";
 import { SearchResults } from "./components/SearchResults";
+import { SearchToolbar } from "./components/SearchToolbar";
+import { SavedSearches } from "./components/SavedSearches";
+import { EngineFilter } from "./components/EngineFilter";
 import { ScrollToTop } from "./components/ScrollToTop";
 import { Settings } from "./components/Settings";
 import { ConfirmModal } from "./components/ConfirmModal";
@@ -11,27 +21,26 @@ import { AddTabModal } from "./components/AddTabModal";
 import { DeleteTabModal } from "./components/DeleteTabModal";
 import { EditEngineModal } from "./components/EditEngineModal";
 import { EditTabModal } from "./components/EditTabModal";
-import { getTabById } from "./utils/searchUtils";
+import { filterEngines, getTabById } from "./utils/searchUtils";
+import { defaultSettings } from "./utils/defaultSettings";
+import {
+  addSavedSearch,
+  markSearchChecked,
+  removeSavedSearch,
+} from "./utils/savedSearches";
+import { useOpenedEngines } from "./utils/useOpenedEngines";
+import { useTheme } from "./utils/useTheme";
 import {
   loadSettings,
   saveSettings,
   loadConfig,
   saveConfig,
+  loadSavedSearches,
+  saveSavedSearches,
 } from "./utils/localStorage";
 import searchEnginesConfig from "./data/searchEngines.json";
 
 const initialConfig: Config = searchEnginesConfig as Config;
-
-const defaultSettings: AppSettings = {
-  theme: "light",
-  cardScale: 1.0,
-  fontSize: 1.0,
-  cardsPerRowMode: "auto",
-  minCardsPerRow: 4,
-  showName: true,
-  showDescription: true,
-  showUrl: true,
-};
 
 /**
  * URLパラメータから検索クエリを取得
@@ -50,9 +59,22 @@ function getTabIdFromUrl(): string {
 }
 
 /**
- * URLパラメータを更新
+ * URLパラメータから並び順を取得
  */
-function updateUrlParameter(query: string, tabId: string) {
+function getSortModeFromUrl(): SortMode {
+  const params = new URLSearchParams(window.location.search);
+  return params.get("sort") === "new" ? "newest" : "default";
+}
+
+/**
+ * URLパラメータを更新。pushを指定するとブラウザの履歴に追加する
+ */
+function updateUrlParameter(
+  query: string,
+  tabId: string,
+  sortMode: SortMode,
+  push = false
+) {
   const url = new URL(window.location.href);
 
   // タブIDを設定
@@ -69,7 +91,18 @@ function updateUrlParameter(query: string, tabId: string) {
     url.searchParams.delete("q");
   }
 
-  window.history.replaceState({}, "", url.toString());
+  // 並び順を設定
+  if (sortMode === "newest") {
+    url.searchParams.set("sort", "new");
+  } else {
+    url.searchParams.delete("sort");
+  }
+
+  if (push) {
+    window.history.pushState({}, "", url.toString());
+  } else {
+    window.history.replaceState({}, "", url.toString());
+  }
 }
 
 export function App() {
@@ -86,8 +119,22 @@ export function App() {
   });
 
   // UI状態
-  const [activeTabId, setActiveTabId] = useState(config.tabs[0]?.id || "");
-  const [searchQuery, setSearchQuery] = useState("");
+  // 検索語、タブ、並び順の初期値はURLパラメータを優先する
+  const [activeTabId, setActiveTabId] = useState(() => {
+    const urlTabId = getTabIdFromUrl();
+    return config.tabs.some((tab) => tab.id === urlTabId)
+      ? urlTabId
+      : config.tabs[0]?.id || "";
+  });
+  const [searchQuery, setSearchQuery] = useState(getQueryFromUrl);
+  const [sortMode, setSortMode] = useState<SortMode>(getSortModeFromUrl);
+  const [engineFilter, setEngineFilter] = useState("");
+  const [savedSearches, setSavedSearches] =
+    useState<SavedSearch[]>(loadSavedSearches);
+  const { openedIds, markOpened, resetOpened } = useOpenedEngines(
+    searchQuery,
+    sortMode
+  );
   const [showSettings, setShowSettings] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -99,7 +146,6 @@ export function App() {
     sourceTabId: string;
     sourceIndex: number;
   } | null>(null);
-  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
 
   const [showAddEngineModal, setShowAddEngineModal] = useState(false);
   const [addEnginePosition, setAddEnginePosition] = useState<number>(0);
@@ -112,20 +158,20 @@ export function App() {
   } | null>(null);
   const [editTabTarget, setEditTabTarget] = useState<string | null>(null);
 
-  // 初回マウント時にURLパラメータから検索クエリとタブIDを読み取る
+  // ブラウザの「戻る」「進む」に合わせて検索語、タブ、並び順を復元
   useEffect(() => {
-    const urlQuery = getQueryFromUrl();
-    const urlTabId = getTabIdFromUrl();
+    const handlePopState = () => {
+      const urlTabId = getTabIdFromUrl();
+      setSearchQuery(getQueryFromUrl());
+      setSortMode(getSortModeFromUrl());
+      if (config.tabs.some((tab) => tab.id === urlTabId)) {
+        setActiveTabId(urlTabId);
+      }
+    };
 
-    if (urlQuery) {
-      setSearchQuery(urlQuery);
-    }
-
-    // URLにタブIDがあり、それが有効な場合は設定
-    if (urlTabId && config.tabs.some((tab) => tab.id === urlTabId)) {
-      setActiveTabId(urlTabId);
-    }
-  }, []);
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [config]);
 
   // 検索クエリが変更されたらページタイトルを更新
   useEffect(() => {
@@ -136,15 +182,13 @@ export function App() {
     }
   }, [searchQuery]);
 
-  // タブIDまたは検索クエリが変更されたらURLを更新
+  // タブID、検索クエリ、並び順が変更されたらURLを更新
   useEffect(() => {
-    updateUrlParameter(searchQuery, activeTabId);
-  }, [searchQuery, activeTabId]);
+    updateUrlParameter(searchQuery, activeTabId, sortMode);
+  }, [searchQuery, activeTabId, sortMode]);
 
   // テーマ適用
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", settings.theme);
-  }, [settings.theme]);
+  useTheme(settings.theme);
 
   // カードスケールと文字サイズを適用
   useEffect(() => {
@@ -176,11 +220,27 @@ export function App() {
 
   const activeTab = getTabById(config, activeTabId);
 
+  // 絞り込み中は全タブのサイトを対象にする（編集モードでは無効）
+  const isFiltering = !editMode && engineFilter.trim() !== "";
+  const visibleEngines = isFiltering
+    ? filterEngines(config, engineFilter)
+    : activeTab?.engines ?? [];
+
   const handleSearch = (query: string) => {
+    if (query !== searchQuery) {
+      // 検索の実行ごとに履歴へ追加し、「戻る」で前の検索語に戻れるようにする
+      updateUrlParameter(query, activeTabId, sortMode, true);
+    }
     setSearchQuery(query);
   };
 
+  const handleSavedSearchesChange = (searches: SavedSearch[]) => {
+    setSavedSearches(searches);
+    saveSavedSearches(searches);
+  };
+
   const handleTabChange = (tabId: string) => {
+    setEngineFilter("");
     setActiveTabId(tabId);
   };
 
@@ -414,12 +474,11 @@ export function App() {
   };
 
   const handleDragEnd = () => {
-    setHoverIndex(null);
+    setDraggedItem(null);
   };
 
   const handleDragOver = (index: number) => {
     if (draggedItem && draggedItem.sourceIndex !== index) {
-      setHoverIndex(index);
 
       // リアルタイムプレビュー：即座に並び替えを適用
       const newConfig = { ...config };
@@ -471,13 +530,10 @@ export function App() {
     }
   };
 
-  const handleDrop = (targetIndex: number) => {
+  const handleDrop = () => {
     // リアルタイムプレビューで既に並び替えが適用されているので、
     // ここでは状態をクリアするだけ
-    console.log(targetIndex);
-    console.log(hoverIndex);
     setDraggedItem(null);
-    setHoverIndex(null);
   };
 
   const handleDropOnTab = (targetTabId: string) => {
@@ -533,6 +589,11 @@ export function App() {
     }
   };
 
+  const handleConfigMerge = (newConfig: Config) => {
+    setConfig(newConfig);
+    saveConfig(newConfig);
+  };
+
   return (
     <div className="app">
       <header className="app-header">
@@ -568,6 +629,29 @@ export function App() {
       <main className="app-main">
         <SearchBox onSearch={handleSearch} initialQuery={searchQuery} />
 
+        <SavedSearches
+          searches={savedSearches}
+          currentQuery={searchQuery}
+          onSave={(query) =>
+            handleSavedSearchesChange(addSavedSearch(savedSearches, query))
+          }
+          onSelect={handleSearch}
+          onMarkChecked={(id) =>
+            handleSavedSearchesChange(markSearchChecked(savedSearches, id))
+          }
+          onDelete={(id) =>
+            handleSavedSearchesChange(removeSavedSearch(savedSearches, id))
+          }
+        />
+
+        {!editMode && (
+          <EngineFilter
+            value={engineFilter}
+            matchCount={visibleEngines.length}
+            onChange={setEngineFilter}
+          />
+        )}
+
         <TabBar
           tabs={config.tabs}
           activeTabId={activeTabId}
@@ -580,10 +664,25 @@ export function App() {
           onDropEngine={handleDropOnTab}
         />
 
-        {activeTab && (
+        {!editMode && (
+          <SearchToolbar
+            engines={visibleEngines}
+            query={searchQuery}
+            sortMode={sortMode}
+            openedIds={openedIds}
+            onSortModeChange={setSortMode}
+            onMarkOpened={markOpened}
+            onResetOpened={resetOpened}
+          />
+        )}
+
+        {(activeTab || isFiltering) && (
           <SearchResults
             query={searchQuery}
-            engines={activeTab.engines}
+            engines={visibleEngines}
+            sortMode={sortMode}
+            openedIds={openedIds}
+            onOpenEngine={(engineId) => markOpened([engineId])}
             editMode={editMode}
             showName={settings.showName}
             showDescription={settings.showDescription}
@@ -624,8 +723,10 @@ export function App() {
         <Settings
           settings={settings}
           config={config}
+          defaultConfig={initialConfig}
           onSettingsChange={handleSettingsChange}
           onConfigImport={handleConfigImport}
+          onConfigMerge={handleConfigMerge}
           onClose={() => setShowSettings(false)}
           onReset={handleSettingsReset}
         />
